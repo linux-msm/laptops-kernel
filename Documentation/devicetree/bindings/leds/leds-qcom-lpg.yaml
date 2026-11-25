@@ -49,6 +49,10 @@ properties:
           - enum:
               - qcom,pm8937-pwm
           - const: qcom,pm8916-pwm
+      - items:
+          - enum:
+              - qcom,pmk8850-pwm
+          - const: qcom,pmk8550-pwm
 
   "#pwm-cells":
     const: 2
