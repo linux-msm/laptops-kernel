@@ -1933,10 +1933,6 @@ static int wsa884x_get_temp(struct wsa884x_priv *wsa884x, long *temp)
 
 	guard(mutex)(&wsa884x->sp_lock);
 
-	/* OTP trims read back as zero until the codec is initialised. */
-	if (!wsa884x->hw_init)
-		return -EAGAIN;
-
 	if (wsa884x->pa_on) {
 		/*
 		 * Reading temperature is possible only when Power Amplifier is
@@ -2071,7 +2067,15 @@ static int wsa884x_tz_get_temp(struct thermal_zone_device *tz, int *temp_mdeg)
 	long mdeg;
 	int ret;
 
-	/* -EAGAIN means no reading yet; don't make the core poll the zone. */
+	/*
+	 * OTP trims read back as zero until the codec is initialised. Report
+	 * no reading rather than -EAGAIN, which makes the core poll the zone.
+	 */
+	if (!wsa884x->hw_init) {
+		*temp_mdeg = THERMAL_TEMP_INVALID;
+		return 0;
+	}
+
 	ret = wsa884x_get_temp(wsa884x, &mdeg);
 	if (ret == -EAGAIN) {
 		*temp_mdeg = THERMAL_TEMP_INVALID;
@@ -2083,10 +2087,6 @@ static int wsa884x_tz_get_temp(struct thermal_zone_device *tz, int *temp_mdeg)
 	*temp_mdeg = (int)mdeg;
 	return 0;
 }
-
-static const struct thermal_zone_params wsa884x_tzp = {
-	.no_hwmon = true,
-};
 
 static struct thermal_zone_device_ops wsa884x_tz_ops = {
 	.get_temp = wsa884x_tz_get_temp,
@@ -2246,7 +2246,7 @@ static int wsa884x_probe(struct sdw_slave *pdev,
 		tz = thermal_tripless_zone_device_register(tz_name,
 							   wsa884x,
 							   &wsa884x_tz_ops,
-							   &wsa884x_tzp);
+							   NULL);
 		if (IS_ERR(tz)) {
 			dev_warn(dev,
 				 "thermal zone '%s' registration failed (%ld); SP T0 kcontrol will read 0 for this codec\n",
