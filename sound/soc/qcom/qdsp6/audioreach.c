@@ -2,9 +2,11 @@
 // Copyright (c) 2020, Linaro Limited
 
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
+#include <linux/thermal.h>
 #include <linux/workqueue.h>
 #include <sound/soc.h>
 #include <sound/soc-dai.h>
@@ -43,6 +45,13 @@ struct sp_vi_r0t0_cfg {
 
 static struct sp_vi_r0t0_cfg sp_vi_r0t0_cfg;
 static DEFINE_MUTEX(sp_vi_r0t0_cfg_lock);
+
+/* Speakers' thermal zones in VI channel order, set by the machine driver */
+static struct {
+	struct thermal_zone_device	*tz[MAX_SP_VI_SPEAKERS];
+	unsigned int			 num;
+} sp_speaker_map;
+static DEFINE_MUTEX(sp_speaker_map_lock);
 
 /* SubGraph Config */
 struct apm_sub_graph_data {
@@ -1605,6 +1614,61 @@ void audioreach_get_sp_vi_r0t0(long *vals, unsigned int count)
 	}
 }
 
+int audioreach_sp_register_speaker_map(struct thermal_zone_device * const *tzs,
+				       unsigned int num)
+{
+	unsigned int i;
+
+	if (num > MAX_SP_VI_SPEAKERS)
+		return -EINVAL;
+
+	guard(mutex)(&sp_speaker_map_lock);
+
+	for (i = 0; i < num; i++)
+		sp_speaker_map.tz[i] = tzs[i];
+	for (; i < MAX_SP_VI_SPEAKERS; i++)
+		sp_speaker_map.tz[i] = NULL;
+	sp_speaker_map.num = num;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(audioreach_sp_register_speaker_map);
+
+/*
+ * Read each speaker's T0 in Q6 (degC * 64), 0 if its zone cannot be read.
+ * Returns the number of slots read, or -EAGAIN if any registered slot came
+ * back unreadable (e.g. the PA was on, so TADC was off). A partial reading
+ * must not be cached as a valid calibration reference.
+ */
+int audioreach_get_sp_vi_t0(long *vals, unsigned int count)
+{
+	unsigned int i, n;
+	bool any_failed = false;
+
+	guard(mutex)(&sp_speaker_map_lock);
+
+	n = min(count, sp_speaker_map.num);
+	for (i = 0; i < n; i++) {
+		int mdeg;
+
+		if (sp_speaker_map.tz[i] &&
+		    !thermal_zone_get_temp(sp_speaker_map.tz[i], &mdeg)) {
+			vals[i] = div_s64((s64)mdeg * 64, 1000);
+		} else {
+			vals[i] = 0;
+			any_failed = true;
+		}
+	}
+	for (; i < count; i++)
+		vals[i] = 0;
+
+	if (any_failed)
+		return -EAGAIN;
+
+	return n;
+}
+EXPORT_SYMBOL_GPL(audioreach_get_sp_vi_t0);
+
 int audioreach_set_sp_vi_r0t0(struct device *dev, const long *vals, unsigned int count)
 {
 	struct sp_vi_r0t0_cfg new = {};
@@ -1670,6 +1734,7 @@ void audioreach_vi_calibration_event(struct device *dev,
 				     const struct event_id_vi_per_spkr_calibration *cali,
 				     u32 num_ch)
 {
+	long t0_live[MAX_SP_VI_SPEAKERS];
 	bool decisive = true;
 	bool success = true;
 	unsigned int i;
@@ -1730,12 +1795,28 @@ void audioreach_vi_calibration_event(struct device *dev,
 			 i, r0_int, r0_frac, sp_vi_r0.r0_cali_q24[i]);
 	}
 
-	/* Only a run where every speaker succeeded gives a usable R0/T0 set */
+	/*
+	 * Only a run where every speaker succeeded gives a usable R0/T0 set.
+	 * The DSP reports only R0, so pair it with the speakers' last T0
+	 * reading. If any zone was unreadable (e.g. PA still on), skip the
+	 * cache: a 0 degC Q6 would be stored as a valid calibration ref.
+	 */
 	if (success) {
-		guard(mutex)(&sp_vi_r0t0_cfg_lock);
-		sp_vi_r0t0_cfg.num_ch = num_ch;
-		for (i = 0; i < num_ch; i++)
-			sp_vi_r0t0_cfg.r0_cali_q24[i] = cali->cali_param[i].r0_cali_q24;
+		int t0_rc = audioreach_get_sp_vi_t0(t0_live, num_ch);
+
+		if (t0_rc < 0) {
+			dev_warn(dev,
+				 "VI calibration: T0 unreadable, not caching R0/T0 (%d)\n",
+				 t0_rc);
+			success = false;
+		} else {
+			guard(mutex)(&sp_vi_r0t0_cfg_lock);
+			sp_vi_r0t0_cfg.num_ch = num_ch;
+			for (i = 0; i < num_ch; i++) {
+				sp_vi_r0t0_cfg.r0_cali_q24[i] = cali->cali_param[i].r0_cali_q24;
+				sp_vi_r0t0_cfg.t0_cali_q6[i] = (s16)t0_live[i];
+			}
+		}
 	}
 
 	dev_info(dev, "VI calibration complete: %s\n", success ? "success" : "failed");
@@ -1820,11 +1901,8 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 		audioreach_arm_vi_calibration();
 
 		rc = audioreach_register_events(graph, module);
-		if (rc) {
-			audioreach_sp_finish_calibration();
-			audioreach_sp_disarm_vi();
+		if (rc)
 			return rc;
-		}
 	}
 
 	op_sz = APM_SP_VI_OP_MODE_CFG_PSIZE(num_speakers);
@@ -1888,26 +1966,23 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 	if (rc)
 		return rc;
 
-	if (mode == PARAM_ID_SP_VI_OP_MODE_NORMAL) {
+	if (sp_operation_mode == PARAM_ID_SP_VI_OP_MODE_NORMAL) {
 		struct apm_module_sp_th_vi_r0t0_cfg *r0t0_cfg;
-		struct sp_vi_r0t0_cfg snap;
 		int r0t0_sz;
 
-		/* Snapshot the cache so q6apm_send_cmd_sync runs with no locks held */
-		scoped_guard(mutex, &sp_vi_r0t0_cfg_lock)
-			snap = sp_vi_r0t0_cfg;
+		guard(mutex)(&sp_vi_r0t0_cfg_lock);
 
-		if (!snap.num_ch)
+		if (!sp_vi_r0t0_cfg.num_ch)
 			return 0;
 
-		if (snap.num_ch != num_speakers) {
+		if (sp_vi_r0t0_cfg.num_ch != num_speakers) {
 			dev_err(graph->dev,
 				"SP R0T0 is for %u speakers, graph has %u\n",
-				snap.num_ch, num_speakers);
+				sp_vi_r0t0_cfg.num_ch, num_speakers);
 			return -EINVAL;
 		}
 
-		r0t0_sz = APM_SP_TH_VI_R0T0_CFG_PSIZE(snap.num_ch);
+		r0t0_sz = APM_SP_TH_VI_R0T0_CFG_PSIZE(sp_vi_r0t0_cfg.num_ch);
 		pkt = audioreach_alloc_apm_cmd_pkt(r0t0_sz, APM_CMD_SET_CFG, 0);
 		if (IS_ERR(pkt))
 			return PTR_ERR(pkt);
@@ -1921,10 +1996,10 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 		param_data->param_id = PARAM_ID_SP_TH_VI_R0T0_CFG;
 		param_data->param_size = r0t0_sz - APM_MODULE_PARAM_DATA_SIZE;
 
-		r0t0_cfg->cfg.num_ch = snap.num_ch;
-		for (i = 0; i < snap.num_ch; i++) {
-			r0t0_cfg->cfg.r0t0_cfg[i].r0_cali_q24 = snap.r0_cali_q24[i];
-			r0t0_cfg->cfg.r0t0_cfg[i].t0_cali_q6 = snap.t0_cali_q6[i];
+		r0t0_cfg->cfg.num_ch = sp_vi_r0t0_cfg.num_ch;
+		for (i = 0; i < sp_vi_r0t0_cfg.num_ch; i++) {
+			r0t0_cfg->cfg.r0t0_cfg[i].r0_cali_q24 = sp_vi_r0t0_cfg.r0_cali_q24[i];
+			r0t0_cfg->cfg.r0t0_cfg[i].t0_cali_q6 = sp_vi_r0t0_cfg.t0_cali_q6[i];
 			r0t0_cfg->cfg.r0t0_cfg[i].reserved = 0;
 		}
 
@@ -1939,16 +2014,16 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 
 		/* Protection is now active on the DSP */
 		dev_info(graph->dev, "SP active in Normal mode (%u channels)\n",
-			 snap.num_ch);
-		for (i = 0; i < snap.num_ch; i++) {
+			 sp_vi_r0t0_cfg.num_ch);
+		for (i = 0; i < sp_vi_r0t0_cfg.num_ch; i++) {
 			int r0_int, r0_frac;
 
-			r0_int = sp_vi_q24_to_int_frac(snap.r0_cali_q24[i], &r0_frac);
+			r0_int = sp_vi_q24_to_int_frac(sp_vi_r0t0_cfg.r0_cali_q24[i], &r0_frac);
 			dev_info(graph->dev,
 				 "  SP ch%u: R0 %d.%03d ohms, T0 %d.%03d degC\n",
 				 i, r0_int, r0_frac,
-				 snap.t0_cali_q6[i] / 64,
-				 abs((snap.t0_cali_q6[i] % 64) * 1000 / 64));
+				 sp_vi_r0t0_cfg.t0_cali_q6[i] / 64,
+				 abs((sp_vi_r0t0_cfg.t0_cali_q6[i] % 64) * 1000 / 64));
 		}
 	}
 
@@ -2179,8 +2254,7 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 
 		break;
 	case MODULE_ID_SPEAKER_PROTECTION_VI:
-		rc = audioreach_speaker_protection_vi(graph, module, cfg,
-						      READ_ONCE(sp_operation_mode));
+		rc = audioreach_speaker_protection_vi(graph, module, cfg);
 		if (!rc)
 			rc = audioreach_speaker_protection_vi_static_cfg(graph, module);
 		if (!rc)
